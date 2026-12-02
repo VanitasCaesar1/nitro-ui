@@ -8,5 +8,7 @@ const manifest = import.meta.resolve(`nitro-hermes-${host}/package.json`);
 const manifestPath = fileURLToPath(manifest);
 const directory = dirname(manifestPath);
 export const hermesBinDirectory = resolve(directory, 'bin');
-export const shermesPath = resolve(hermesBinDirectory, 'shermes');
-export const hermescPath = resolve(hermesBinDirectory, 'hermesc');
+/** The file extension of the host compilers: `.exe` on Windows. */
+export const executableSuffix = process.platform === 'win32' ? '.exe' : '';
+export const shermesPath = resolve(hermesBinDirectory, `shermes${executableSuffix}`);
+export const hermescPath = resolve(hermesBinDirectory, `hermesc${executableSuffix}`);

@@ -11,7 +11,11 @@ import { archiveIntegrity, publishedIntegrity } from './releaseRegistry'
 
 const root = resolve(import.meta.dir, '../packages/nitro-hermes')
 const source = join(root, 'hermes')
-const hosts = ['darwin-arm64', 'linux-x64'] as const
+const hosts = ['darwin-arm64', 'linux-x64', 'win32-x64'] as const
+const suffix = process.platform === 'win32' ? '.exe' : ''
+const compilers = ['shermes', 'hermesc'].map(name => `${name}${suffix}`)
+// Windows runs npm through its npm.cmd shim.
+const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const manifestSchema = z.object({ name: z.string(), private: z.literal(true) }).passthrough()
 
 /** The SDK release number does not affect host compiler compatibility. */
@@ -22,8 +26,9 @@ export async function compilerVersion() {
   const inputs = ['scripts/build-shermes.ts', ...hosts.map(host => `compilers/${host}/package.json`)]
   for (const input of inputs) {
     const path = join(root, input)
-    const bytes = await readFile(path)
-    recipe.update(bytes)
+    // Windows checkouts may convert line endings, which must not change the version.
+    const text = await readFile(path, 'utf8')
+    recipe.update(text.replaceAll('\r\n', '\n'))
   }
   const digest = recipe.digest('hex')
   return `0.0.0-g${revision}.b${digest.slice(0, 16)}`
@@ -50,11 +55,13 @@ async function prepare(version: string, name: string, bin: string, temporary: st
     await Bun.write(archive, response)
     const integrity = await archiveIntegrity(archive)
     if (integrity !== published) throw new Error(`Invalid npm archive for ${name}@${version}.`)
-    await run(['tar', '-xzf', archive, '--strip-components=2', '-C', staged, 'package/bin/shermes', 'package/bin/hermesc'], temporary)
+    // Relative paths, because GNU tar on Windows reads `C:` in a path as a remote host.
+    const members = compilers.map(compiler => `package/bin/${compiler}`)
+    await run(['tar', '-xzf', filename, '--strip-components=2', '-C', 'bin', ...members], temporary)
   }
   await mkdir(bin, { recursive: true })
   await rm(marker, { force: true })
-  for (const compiler of ['shermes', 'hermesc']) {
+  for (const compiler of compilers) {
     const from = join(staged, compiler)
     const to = join(bin, compiler)
     await copyFile(from, to)
@@ -66,10 +73,12 @@ async function prepare(version: string, name: string, bin: string, temporary: st
 const stagedVersions = z.array(z.object({ packageName: z.string(), version: z.string() }))
 
 function isStaged(name: string, version: string) {
-  const result = execFileSync('npm', ['stage', 'list', name, '--json', '--registry=https://registry.npmjs.org'], {
+  const result = execFileSync(npm, ['stage', 'list', name, '--json', '--registry=https://registry.npmjs.org'], {
     cwd: tmpdir(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
+    // Windows only runs npm.cmd through a shell.
+    shell: process.platform === 'win32',
   })
   const json: unknown = JSON.parse(result)
   const stages = stagedVersions.parse(json)
@@ -78,8 +87,8 @@ function isStaged(name: string, version: string) {
 
 export async function hostCompilers(version: string, mode: 'prepare' | 'stage' | 'publish', packDirectory?: string) {
   const host = `${process.platform}-${process.arch}`
-  if (host !== 'darwin-arm64' && host !== 'linux-x64') throw new Error(`Unsupported Hermes compiler host: ${host}`)
-  if (mode === 'stage' && host !== 'linux-x64') throw new Error('Stage the Linux compilers from the x64 CI runner.')
+  if (host !== 'darwin-arm64' && host !== 'linux-x64' && host !== 'win32-x64') throw new Error(`Unsupported Hermes compiler host: ${host}`)
+  if (mode === 'stage' && host === 'darwin-arm64') throw new Error('Stage the Linux and Windows compilers from their x64 CI runners.')
   if (mode === 'publish' && host !== 'darwin-arm64') throw new Error('Publish the Mac compilers from an Apple Silicon Mac.')
   const directory = join(root, 'compilers', host)
   const name = `nitro-hermes-${host}`
@@ -88,8 +97,8 @@ export async function hostCompilers(version: string, mode: 'prepare' | 'stage' |
   const marker = Bun.file(markerPath)
   const stamped = await marker.exists()
   const previous = stamped ? await marker.text() : undefined
-  const shermes = join(bin, 'shermes')
-  const hermesc = join(bin, 'hermesc')
+  const shermes = join(bin, `shermes${suffix}`)
+  const hermesc = join(bin, `hermesc${suffix}`)
   const shermesFile = Bun.file(shermes)
   const hermescFile = Bun.file(hermesc)
   const ready = previous === version && await shermesFile.exists() && await hermescFile.exists()
@@ -115,7 +124,7 @@ export async function hostCompilers(version: string, mode: 'prepare' | 'stage' |
     const pkg = join(temporary, 'package')
     const packagedBin = join(pkg, 'bin')
     await mkdir(packagedBin, { recursive: true })
-    for (const compiler of ['shermes', 'hermesc']) {
+    for (const compiler of compilers) {
       const from = join(bin, compiler)
       const to = join(packagedBin, compiler)
       await copyFile(from, to)
@@ -128,13 +137,13 @@ export async function hostCompilers(version: string, mode: 'prepare' | 'stage' |
     await writeFile(packagePath, serialized)
     if (packDirectory !== undefined) {
       await mkdir(packDirectory, { recursive: true })
-      await run(['npm', 'pack', '--pack-destination', packDirectory, '--ignore-scripts'], pkg)
+      await run([npm, 'pack', '--pack-destination', packDirectory, '--ignore-scripts'], pkg)
     }
     const flags = ['--tag', 'latest', '--access', 'public', '--registry=https://registry.npmjs.org', '--ignore-scripts']
-    if (mode === 'publish') await run(['npm', 'publish', ...flags], pkg)
+    if (mode === 'publish') await run([npm, 'publish', ...flags], pkg)
     if (mode === 'stage') {
       try {
-        await run(['npm', 'stage', 'publish', ...flags], pkg)
+        await run([npm, 'stage', 'publish', ...flags], pkg)
       } catch (error) {
         const approved = await publishedIntegrity(name, version)
         if (approved !== undefined) return
